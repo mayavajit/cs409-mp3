@@ -59,7 +59,7 @@ module.exports = function (router) {
             const tasks = await query.exec();
             res.json({ message: 'OK', data: tasks });
         } catch (err) {
-            res.status(500).json({ message: err.message, data: {} });
+            res.status(500).json({ message: 'Error getting tasks', data: {} });
         }
     });
 
@@ -73,19 +73,21 @@ module.exports = function (router) {
             
             const task = new Task({ name, description, deadline, completed, dueDate, assignedUser, assignedUserName, dateCreated: new Date() });
             const saved = await task.save();
-            //need to add the task to the user's pendingTasks array
-            if (assignedUser !== "") {
-                const user = await User.findById(assignedUser);
-                if (!user) {
+            // add to user's pendingTasks only if assigned and the SAVED task is not completed
+            if (assignedUser !== "" && saved.completed === false) {
+                const updated = await User.findByIdAndUpdate(
+                    assignedUser,
+                    { $addToSet: { pendingTasks: String(saved._id) } },
+                    { new: false }
+                );
+                if (!updated) {
                     return res.status(404).json({ message: 'User not found', data: {} });
                 }
-                user.pendingTasks.push(saved._id);
-                await user.save();
             }
 
             res.status(201).json({ message: 'Task created', data: saved });
         } catch (err) {
-            res.status(400).json({ message: err.message, data: {} });
+            res.status(400).json({ message: 'Error creating task', data: {} });
         }
     });
 
@@ -128,13 +130,15 @@ module.exports = function (router) {
             }
             const new_task = await Task.findByIdAndUpdate(req.params.id, { name, description, deadline, completed, dueDate, assignedUser, assignedUserName }, { new: true });
             //need to update the user's pendingTasks array
-            if (new_task.assignedUser !== "") {
-                const user = await User.findById(new_task.assignedUser);
-                if (!user) {
+            if (new_task.assignedUser !== "" && new_task.completed === false) {
+                const updated = await User.findByIdAndUpdate(
+                    new_task.assignedUser,
+                    { $addToSet: { pendingTasks: String(new_task._id) } },
+                    { new: false }
+                );
+                if (!updated) {
                     return res.status(404).json({ message: 'User not found', data: {} });
                 }
-                user.pendingTasks.push(new_task._id);
-                await user.save();
             }
             res.json({ message: 'Task updated', data: new_task });
         }

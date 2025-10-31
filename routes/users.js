@@ -59,7 +59,7 @@ module.exports = function (router) {
             const users = await query.exec();
             res.json({ message: 'OK', data: users });
         } catch (err) {
-            res.status(500).json({ message: err.message, data: {} });
+            res.status(500).json({ message: 'Server error', data: {} });
         }
     });
 
@@ -85,7 +85,7 @@ module.exports = function (router) {
             const saved = await user.save();
             res.status(201).json({ message: 'User created', data: saved });
         } catch (err) {
-            res.status(400).json({ message: err.message, data: {} });
+            res.status(400).json({ message: 'Error creating user', data: {} });
         }
     });
 
@@ -117,19 +117,62 @@ module.exports = function (router) {
     usersIdRoute.put(async function (req, res) {
         try {
             const { name, email, pendingTasks } = req.body;
-            const user = await User.findByIdAndUpdate(req.params.id, { name, email, pendingTasks }, { new: true });
-            res.json({ message: 'User updated', data: user });
+            if (!name || !email) {
+                return res.status(400).json({ message: 'Name and email are required', data: {} });
+            }
+            //multiple users cannot have the same email
+            const existingUser = await User.findOne({ email });
+            if (existingUser && existingUser._id.toString() !== req.params.id) {
+                return res.status(400).json({ message: 'User with this email already exists', data: {} });
+            }
+
+            const currentUser = await User.findById(req.params.id);
+            if (!currentUser) {
+                return res.status(404).json({ message: 'User not found', data: {} });
+            }
+
+            const userId = req.params.id;
+            const oldPending = Array.isArray(currentUser.pendingTasks) ? currentUser.pendingTasks.map(String) : [];
+            const newPending = Array.isArray(pendingTasks) ? pendingTasks.map(String) : [];
+
+            const toAdd = newPending.filter(id => !oldPending.includes(id));
+            const toRemove = oldPending.filter(id => !newPending.includes(id));
+
+            // validate additions are not assigned to someone else
+            if (toAdd.length > 0) {
+                const conflicts = await Task.find({ _id: { $in: toAdd }, assignedUser: { $ne: '' , $nin: [userId] } });
+                if (conflicts.length > 0) {
+                    return res.status(400).json({ message: 'Some tasks are already assigned to another user', data: {} });
+                }
+            }
+
+            if (toRemove.length > 0) {
+                await Task.updateMany(
+                    { _id: { $in: toRemove }, assignedUser: userId },
+                    { $set: { assignedUser: '', assignedUserName: 'unassigned' } }
+                );
+            }
+
+            if (toAdd.length > 0) {
+                await Task.updateMany(
+                    { _id: { $in: toAdd } },
+                    { $set: { assignedUser: userId, assignedUserName: name, completed: false } }
+                );
+            }
+
+            const user = await User.findByIdAndUpdate(userId, { name, email, pendingTasks: newPending }, { new: true });
+            return res.json({ message: 'User updated', data: user });
         }
         catch (err) {
-            res.status(404).json({ message: 'User not found', data: {} });
+            return res.status(500).json({ message: 'Server error', data: {} });
         }
     });
 
     usersIdRoute.delete(async function (req, res) {
         try {
             await User.findByIdAndDelete(req.params.id);
-            //need to delete the user's pendingTasks array
-            await Task.deleteMany({ assignedUser: String(req.params.id) });
+            //need to unassign the tasks from the user's pendingTasks array
+            await Task.updateMany({ assignedUser: String(req.params.id) }, { $set: { assignedUser: '', assignedUserName: 'unassigned' } });
             res.json({ message: 'User deleted', data: {} });
         }
         catch (err) {
