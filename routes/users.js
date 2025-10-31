@@ -1,0 +1,141 @@
+module.exports = function (router) {
+    const express = require('express');
+    const User = require('../models/user');
+    const Task = require('../models/task');
+    
+    // Create a new router for this module to avoid conflicts
+    const usersRouter = express.Router();
+    
+    // Mounted under /api/users in routes/index.js, so use collection root here
+    const usersRoute = usersRouter.route('/');
+    const usersIdRoute = usersRouter.route('/:id');
+
+    // GET /api/users -> list all users with query params
+    usersRoute.get(async function (req, res) {
+        // Expect JSON-encoded query params: where, sort, select
+        // Numeric params: skip, limit; Flag: count
+        const safeParse = (value) => {
+            if (value === undefined) return undefined;
+            try { return JSON.parse(value); } catch (e) { return { __parse_error: e.message }; }
+        };
+
+        const whereObj = safeParse(req.query.where);
+        const sortObj = safeParse(req.query.sort);
+        const selectObj = safeParse(req.query.select);
+
+        if (whereObj && whereObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for where: ' + whereObj.__parse_error, data: {} });
+        }
+        if (sortObj && sortObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for sort: ' + sortObj.__parse_error, data: {} });
+        }
+        if (selectObj && selectObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for select: ' + selectObj.__parse_error, data: {} });
+        }
+
+        const skip = req.query.skip !== undefined ? parseInt(req.query.skip, 10) : undefined;
+        const limit = req.query.limit !== undefined ? parseInt(req.query.limit, 10) : undefined; // unlimited by default for users
+        const count = req.query.count !== undefined ? String(req.query.count).toLowerCase() === 'true' : false;
+
+        if (req.query.skip !== undefined && Number.isNaN(skip)) {
+            return res.status(400).json({ message: 'Invalid skip value', data: {} });
+        }
+        if (req.query.limit !== undefined && Number.isNaN(limit)) {
+            return res.status(400).json({ message: 'Invalid limit value', data: {} });
+        }
+
+        try {
+            if (count) {
+                const total = await User.countDocuments(whereObj || {});
+                return res.json({ message: 'OK', data: total });
+            }
+
+            let query = User.find(whereObj || {});
+            if (sortObj) query = query.sort(sortObj);
+            if (selectObj) query = query.select(selectObj);
+            if (typeof skip === 'number') query = query.skip(skip);
+            if (typeof limit === 'number') query = query.limit(limit);
+
+            const users = await query.exec();
+            res.json({ message: 'OK', data: users });
+        } catch (err) {
+            res.status(500).json({ message: err.message, data: {} });
+        }
+    });
+
+    // POST /api/users -> create a new user
+    usersRoute.post(async function (req, res) {
+        try {
+            const { name, email, pendingTasks } = req.body;
+            if (!name || !email) {
+                return res.status(400).json({ message: 'Name and email are required', data: {} });
+            }
+            //multiple users cannot have the same email
+            const existingUser = await User.findOne({ email });
+            if (existingUser) {
+                return res.status(400).json({ message: 'User with this email already exists', data: {} });
+            }
+            const user = new User({
+                name,
+                email,
+                pendingTasks: Array.isArray(pendingTasks) ? pendingTasks : [],
+                dateCreated: new Date()
+            });
+
+            const saved = await user.save();
+            res.status(201).json({ message: 'User created', data: saved });
+        } catch (err) {
+            res.status(400).json({ message: err.message, data: {} });
+        }
+    });
+
+    usersIdRoute.get(async function (req, res) {
+        try {
+            const selectObj = (() => {
+                if (req.query && req.query.select !== undefined) {
+                    try { return JSON.parse(req.query.select); } catch (e) {
+                        return { __parse_error: e.message };
+                    }
+                }
+                return undefined;
+            })();
+            if (selectObj && selectObj.__parse_error) {
+                return res.status(400).json({ message: 'Invalid JSON for select: ' + selectObj.__parse_error, data: {} });
+            }
+
+            const user = await User.findById(req.params.id).select(selectObj || undefined);
+            if (!user) {
+                return res.status(404).json({ message: 'User not found', data: {} });
+            }
+            res.json({ message: 'OK', data: user });
+        }
+        catch (err) {
+            res.status(404).json({ message: 'User not found', data: {} });
+        }
+    });
+
+    usersIdRoute.put(async function (req, res) {
+        try {
+            const { name, email, pendingTasks } = req.body;
+            const user = await User.findByIdAndUpdate(req.params.id, { name, email, pendingTasks }, { new: true });
+            res.json({ message: 'User updated', data: user });
+        }
+        catch (err) {
+            res.status(404).json({ message: 'User not found', data: {} });
+        }
+    });
+
+    usersIdRoute.delete(async function (req, res) {
+        try {
+            await User.findByIdAndDelete(req.params.id);
+            //need to delete the user's pendingTasks array
+            await Task.deleteMany({ assignedUser: String(req.params.id) });
+            res.json({ message: 'User deleted', data: {} });
+        }
+        catch (err) {
+            res.status(404).json({ message: 'User not found', data: {} });
+        }
+    });
+
+    return usersRouter;
+}
