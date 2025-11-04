@@ -91,17 +91,20 @@ module.exports = function (router) {
             }
             if (dueDate !== undefined) taskData.dueDate = dueDate;
             if (assignedUser !== undefined) taskData.assignedUser = assignedUser;
-            if (assignedUserName !== undefined) taskData.assignedUserName = assignedUserName;
+            const user = await User.findById(assignedUser);
+            if (!user) {
+                return res.status(400).json({ message: 'Assigned user not found', data: {} });
+            }
+            if (assignedUserName !== undefined && user.name !== assignedUserName) {
+                return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
+            }
+            taskData.assignedUserName = user.name;
             
             const task = new Task(taskData);
             const saved = await task.save();
             // add to user's pendingTasks only if assigned and the SAVED task is not completed
             // $addToSet automatically prevents duplicates
             if (saved.assignedUser !== "" && saved.completed === false) {
-                const userExists = await User.exists({ _id: saved.assignedUser });
-                if (!userExists) {
-                    return res.status(404).json({ message: 'User not found', data: {} });
-                }
                 // Use $addToSet to prevent duplicates - silently succeeds if already present
                 await User.updateOne(
                     { _id: saved.assignedUser },
@@ -111,7 +114,7 @@ module.exports = function (router) {
 
             return res.status(201).json({ message: 'Task created', data: saved });
         } catch (err) {
-            res.status(400).json({ message: 'Error creating task', data: {} });
+            res.status(500).json({ message: 'Server error', data: {} });
         }
     });
 
@@ -172,7 +175,14 @@ module.exports = function (router) {
             }
             if (dueDate !== undefined) updateData.dueDate = dueDate;
             if (assignedUser !== undefined) updateData.assignedUser = assignedUser;
-            if (assignedUserName !== undefined) updateData.assignedUserName = assignedUserName;
+            const user = await User.findById(assignedUser);
+            if (!user) {
+                return res.status(400).json({ message: 'Assigned user not found', data: {} });
+            }
+            if (assignedUserName !== undefined && user.name !== assignedUserName) {
+                return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
+            }
+            updateData.assignedUserName = user.name;
             
             const new_task = await Task.findByIdAndUpdate(req.params.id, updateData, { new: true });
             //need to update the user's pendingTasks array
