@@ -110,7 +110,7 @@ module.exports = function (router) {
             res.json({ message: 'OK', data: user });
         }
         catch (err) {
-            res.status(404).json({ message: 'User not found', data: {} });
+            res.status(500).json({ message: 'Server error', data: {} });
         }
     });
 
@@ -133,16 +133,22 @@ module.exports = function (router) {
 
             const userId = req.params.id;
             const oldPending = Array.isArray(currentUser.pendingTasks) ? currentUser.pendingTasks.map(String) : [];
-            const newPending = Array.isArray(pendingTasks) ? pendingTasks.map(String) : [];
+            // Deduplicate the input array before processing
+            const newPendingRaw = Array.isArray(pendingTasks) ? pendingTasks.map(String) : [];
+            const newPending = [...new Set(newPendingRaw)]; // Remove duplicates
 
-            const toAdd = newPending.filter(id => !oldPending.includes(id));
+            const toAdd = newPending; //need to add all new pending tasks, not just the ones that are not already in the user's pendingTasks array
             const toRemove = oldPending.filter(id => !newPending.includes(id));
 
-            // validate additions are not assigned to someone else
+            // validate additions are not assigned to someone else and are not already completed
             if (toAdd.length > 0) {
                 const conflicts = await Task.find({ _id: { $in: toAdd }, assignedUser: { $ne: '' , $nin: [userId] } });
+                const alreadyCompleted = await Task.find({ _id: { $in: toAdd }, completed: true });
                 if (conflicts.length > 0) {
                     return res.status(400).json({ message: 'Some tasks are already assigned to another user', data: {} });
+                }
+                if (alreadyCompleted.length > 0) {
+                    return res.status(400).json({ message: 'Some tasks are already completed', data: {} });
                 }
             }
 
@@ -160,7 +166,7 @@ module.exports = function (router) {
                 );
             }
 
-            const user = await User.findByIdAndUpdate(userId, { name, email, pendingTasks: newPending }, { new: true });
+            const user = await User.findByIdAndUpdate(userId, { name, email, pendingTasks: newPending }, { new: true, setDefaultsOnInsert: true });
             return res.json({ message: 'User updated', data: user });
         }
         catch (err) {
@@ -170,13 +176,16 @@ module.exports = function (router) {
 
     usersIdRoute.delete(async function (req, res) {
         try {
-            await User.findByIdAndDelete(req.params.id);
+            const user = await User.findByIdAndDelete(req.params.id);
+            if (!user) {
+                return res.status(404).json({ message: 'User not found', data: {} });
+            }
             //need to unassign the tasks from the user's pendingTasks array
             await Task.updateMany({ assignedUser: String(req.params.id) }, { $set: { assignedUser: '', assignedUserName: 'unassigned' } });
-            res.json({ message: 'User deleted', data: {} });
+            res.status(204).json({ message: 'User deleted', data: {} });
         }
         catch (err) {
-            res.status(404).json({ message: 'User not found', data: {} });
+            res.status(500).json({ message: 'Server error', data: {} });
         }
     });
 

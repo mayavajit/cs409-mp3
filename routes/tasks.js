@@ -71,21 +71,45 @@ module.exports = function (router) {
                 return res.status(400).json({ message: 'Name and deadline are required', data: {} });
             }
             
-            const task = new Task({ name, description, deadline, completed, dueDate, assignedUser, assignedUserName, dateCreated: new Date() });
+            // Build task data, only including provided fields to preserve defaults
+            const taskData = {
+                name,
+                description: description !== undefined ? description : '',
+                deadline,
+                dateCreated: new Date()
+            };
+            // Only set completed if explicitly provided and not null, otherwise use default false
+            if (completed !== undefined && completed !== null) {
+                // Properly parse boolean - handle string 'true'/'false' and actual booleans
+                if (typeof completed === 'string') {
+                    taskData.completed = completed.toLowerCase() === 'true';
+                } else {
+                    taskData.completed = Boolean(completed);
+                }
+            } else {
+                taskData.completed = false; // Explicitly set default
+            }
+            if (dueDate !== undefined) taskData.dueDate = dueDate;
+            if (assignedUser !== undefined) taskData.assignedUser = assignedUser;
+            if (assignedUserName !== undefined) taskData.assignedUserName = assignedUserName;
+            
+            const task = new Task(taskData);
             const saved = await task.save();
             // add to user's pendingTasks only if assigned and the SAVED task is not completed
-            if (assignedUser !== "" && saved.completed === false) {
-                const updated = await User.findByIdAndUpdate(
-                    assignedUser,
-                    { $addToSet: { pendingTasks: String(saved._id) } },
-                    { new: false }
-                );
-                if (!updated) {
+            // $addToSet automatically prevents duplicates
+            if (saved.assignedUser !== "" && saved.completed === false) {
+                const userExists = await User.exists({ _id: saved.assignedUser });
+                if (!userExists) {
                     return res.status(404).json({ message: 'User not found', data: {} });
                 }
+                // Use $addToSet to prevent duplicates - silently succeeds if already present
+                await User.updateOne(
+                    { _id: saved.assignedUser },
+                    { $addToSet: { pendingTasks: String(saved._id) } }
+                );
             }
 
-            res.status(201).json({ message: 'Task created', data: saved });
+            return res.status(201).json({ message: 'Task created', data: saved });
         } catch (err) {
             res.status(400).json({ message: 'Error creating task', data: {} });
         }
@@ -120,6 +144,9 @@ module.exports = function (router) {
         try {
             const { name, description, deadline, completed, dueDate, assignedUser, assignedUserName } = req.body;
             const old_task = await Task.findById(req.params.id);
+            if (!old_task) {
+                return res.status(404).json({ message: 'Task not found', data: {} });
+            }
             //delete the task from the old user's pendingTasks array
             if (old_task.assignedUser !== "") {
                 await User.findByIdAndUpdate(
@@ -128,19 +155,41 @@ module.exports = function (router) {
                     { new: false }
                 );
             }
-            const new_task = await Task.findByIdAndUpdate(req.params.id, { name, description, deadline, completed, dueDate, assignedUser, assignedUserName }, { new: true });
-            //need to update the user's pendingTasks array
-            if (new_task.assignedUser !== "" && new_task.completed === false) {
-                const updated = await User.findByIdAndUpdate(
-                    new_task.assignedUser,
-                    { $addToSet: { pendingTasks: String(new_task._id) } },
-                    { new: false }
-                );
-                if (!updated) {
-                    return res.status(404).json({ message: 'User not found', data: {} });
+            
+            // Build update object with only provided fields to preserve defaults
+            const updateData = {};
+            if (name !== undefined) updateData.name = name;
+            if (description !== undefined) updateData.description = description;
+            if (deadline !== undefined) updateData.deadline = deadline;
+            // Only set completed if explicitly provided and not null
+            if (completed !== undefined && completed !== null) {
+                // Properly parse boolean - handle string 'true'/'false' and actual booleans
+                if (typeof completed === 'string') {
+                    updateData.completed = completed.toLowerCase() === 'true';
+                } else {
+                    updateData.completed = Boolean(completed);
                 }
             }
-            res.json({ message: 'Task updated', data: new_task });
+            if (dueDate !== undefined) updateData.dueDate = dueDate;
+            if (assignedUser !== undefined) updateData.assignedUser = assignedUser;
+            if (assignedUserName !== undefined) updateData.assignedUserName = assignedUserName;
+            
+            const new_task = await Task.findByIdAndUpdate(req.params.id, updateData, { new: true });
+            //need to update the user's pendingTasks array
+            if (new_task.assignedUser !== "" && new_task.completed === false) {
+                const result = await User.updateOne(
+                    { _id: new_task.assignedUser, pendingTasks: { $ne: String(new_task._id) } },
+                    { $addToSet: { pendingTasks: String(new_task._id) } }
+                );
+                if (result.matchedCount === 0) {
+                    const userExists = await User.exists({ _id: new_task.assignedUser });
+                    if (!userExists) {
+                        return res.status(404).json({ message: 'User not found', data: {} });
+                    }
+                    return res.status(400).json({ message: 'Task already in user\'s pendingTasks', data: {} });
+                }
+            }
+            return res.json({ message: 'Task updated', data: new_task });
         }
         catch (err) {
             res.status(404).json({ message: 'Task not found', data: {} });
@@ -150,6 +199,10 @@ module.exports = function (router) {
     tasksIdRoute.delete(async function (req, res) {
         try {
             const task = await Task.findByIdAndDelete(req.params.id);
+
+            if (!task) {
+                return res.status(404).json({ message: 'Task not found', data: {} });
+            }
             
             //need to remove the task from the user's pendingTasks array
             if (task.assignedUser !== "") {
@@ -159,10 +212,10 @@ module.exports = function (router) {
                     { new: false }
                 );
             }
-            res.json({ message: 'Task deleted', data: {} });
+            res.status(204).json({ message: 'Task deleted', data: {} });
         }
         catch (err) {
-            res.status(404).json({ message: 'Task not found', data: {} });
+            res.status(500).json({ message: 'Server error', data: {} });
         }
     });
 
