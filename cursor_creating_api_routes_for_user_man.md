@@ -1,5 +1,5 @@
 # Creating API routes for user management
-_Exported on 11/4/2025 at 15:00:42 CST from Cursor (2.0.34)_
+_Exported on 11/4/2025 at 15:48:29 CST from Cursor (2.0.34)_
 
 ---
 
@@ -6763,4 +6763,794 @@ Fixed the boolean parsing issue. The problem was:
 - PUT handler: Same string parsing logic
 
 Now when you run the dbFill script, tasks should have the correct `completed` values based on the random generation (`randint(0,10) > 5`), which should result in roughly 50% completed and 50% incomplete tasks.
+
+---
+
+**User**
+
+PUT users and PUT tasks should replace the entire task/user with the supplied task/user. I want to preserve defaults but still replace the whole task/user (values that aren't provided should be reset back to defaults)
+
+---
+
+**Cursor**
+
+
+Updating PUT handlers to replace entire resources: if a field isn't provided, set it to its default. Checking the current PUT handlers:
+
+
+Checking the models for default values:
+
+
+Updating both PUT handlers to replace entire resources with defaults:
+
+
+```javascript
+module.exports = function (router) {
+    const express = require('express');
+    const Task = require('../models/task');
+    const User = require('../models/user');
+
+    // Create a new router for this module to avoid conflicts
+    const tasksRouter = express.Router();
+
+    // Mounted under /api/tasks in routes/index.js, so use collection root here
+    const tasksRoute = tasksRouter.route('/');
+    const tasksIdRoute = tasksRouter.route('/:id');
+
+    // GET /api/tasks -> list all tasks with query params
+    tasksRoute.get(async function (req, res) {
+        // Expect JSON-encoded query params: where, sort, select
+        // Numeric params: skip, limit; Flag: count
+        const safeParse = (value) => {
+            if (value === undefined) return undefined;
+            try { return JSON.parse(value); } catch (e) { return { __parse_error: e.message }; }
+        };
+
+        const whereObj = safeParse(req.query.where);
+        const sortObj = safeParse(req.query.sort);
+        const selectObj = safeParse(req.query.select);
+
+        if (whereObj && whereObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for where: ' + whereObj.__parse_error, data: {} });
+        }
+        if (sortObj && sortObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for sort: ' + sortObj.__parse_error, data: {} });
+        }
+        if (selectObj && selectObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for select: ' + selectObj.__parse_error, data: {} });
+        }
+
+        const skip = req.query.skip !== undefined ? parseInt(req.query.skip, 10) : undefined;
+        const limit = req.query.limit !== undefined ? parseInt(req.query.limit, 10) : 100; // default 100 for tasks
+        const count = req.query.count !== undefined ? String(req.query.count).toLowerCase() === 'true' : false;
+
+        if (req.query.skip !== undefined && Number.isNaN(skip)) {
+            return res.status(400).json({ message: 'Invalid skip value', data: {} });
+        }
+        if (req.query.limit !== undefined && Number.isNaN(limit)) {
+            return res.status(400).json({ message: 'Invalid limit value', data: {} });
+        }
+
+        try {
+            if (count) {
+                const total = await Task.countDocuments(whereObj || {});
+                return res.json({ message: 'OK', data: total });
+            }
+
+            let query = Task.find(whereObj || {});
+            if (sortObj) query = query.sort(sortObj);
+            if (selectObj) query = query.select(selectObj);
+            if (typeof skip === 'number') query = query.skip(skip);
+            query = query.limit(limit); // limit defaults to 100 for tasks
+
+            const tasks = await query.exec();
+            res.json({ message: 'OK', data: tasks });
+        } catch (err) {
+            res.status(500).json({ message: 'Error getting tasks', data: {} });
+        }
+    });
+
+    // POST /api/tasks -> create a new task
+    tasksRoute.post(async function (req, res) {
+        try {
+            const { name, description, deadline, completed, dueDate, assignedUser, assignedUserName } = req.body;
+            if (!name || !deadline) {
+                return res.status(400).json({ message: 'Name and deadline are required', data: {} });
+            }
+            
+            // Build task data, only including provided fields to preserve defaults
+            const taskData = {
+                name,
+                description: description !== undefined ? description : '',
+                deadline,
+                dateCreated: new Date()
+            };
+            // Only set completed if explicitly provided and not null, otherwise use default false
+            if (completed !== undefined && completed !== null) {
+                // Properly parse boolean - handle string 'true'/'false' and actual booleans
+                if (typeof completed === 'string') {
+                    taskData.completed = completed.toLowerCase() === 'true';
+                } else {
+                    taskData.completed = Boolean(completed);
+                }
+            } else {
+                taskData.completed = false; // Explicitly set default
+            }
+            if (dueDate !== undefined) taskData.dueDate = dueDate;
+            if (assignedUser !== undefined) {
+                if (!isValidObjectId(assignedUser)) {
+                    return res.status(400).json({ message: 'Invalid assigned user ID', data: {} });
+                }
+                taskData.assignedUser = assignedUser;
+                const user = await User.findById(assignedUser);
+                if (!user) {
+                    return res.status(400).json({ message: 'Assigned user not found', data: {} });
+                }
+                if (assignedUserName !== undefined && user.name !== assignedUserName) {
+                    return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
+                }
+                taskData.assignedUserName = user.name;
+            }
+            
+            const task = new Task(taskData);
+            const saved = await task.save();
+            // add to user's pendingTasks only if assigned and the SAVED task is not completed
+            // $addToSet automatically prevents duplicates
+            if (saved.assignedUser !== "" && saved.completed === false) {
+                // Use $addToSet to prevent duplicates - silently succeeds if already present
+                await User.updateOne(
+                    { _id: saved.assignedUser },
+                    { $addToSet: { pendingTasks: String(saved._id) } }
+                );
+            }
+
+            return res.status(201).json({ message: 'Task created', data: saved });
+        } catch (err) {
+            res.status(500).json({ message: 'Server error', data: {} });
+        }
+    });
+
+    tasksIdRoute.get(async function (req, res) {
+        try {
+            const selectObj = (() => {
+                if (req.query && req.query.select !== undefined) {
+                    try { return JSON.parse(req.query.select); } catch (e) {
+                        return { __parse_error: e.message };
+                    }
+                }
+                return undefined;
+            })();
+            if (selectObj && selectObj.__parse_error) {
+                return res.status(400).json({ message: 'Invalid JSON for select: ' + selectObj.__parse_error, data: {} });
+            }
+
+            const task = await Task.findById(req.params.id).select(selectObj || undefined);
+            if (!task) {
+                return res.status(404).json({ message: 'Task not found', data: {} });
+            }
+            res.json({ message: 'OK', data: task });
+        }
+        catch (err) {
+            res.status(404).json({ message: 'Task not found', data: {} });
+        }
+    });
+
+    tasksIdRoute.put(async function (req, res) {
+        try {
+            const { name, description, deadline, completed, dueDate, assignedUser, assignedUserName } = req.body;
+            const old_task = await Task.findById(req.params.id);
+            if (!old_task) {
+                return res.status(404).json({ message: 'Task not found', data: {} });
+            }
+            
+            // Validate required fields
+            if (!name || !deadline) {
+                return res.status(400).json({ message: 'Name and deadline are required', data: {} });
+            }
+            
+            //delete the task from the old user's pendingTasks array
+            if (old_task.assignedUser !== "") {
+                await User.findByIdAndUpdate(
+                    old_task.assignedUser,
+                    { $pull: { pendingTasks: String(old_task._id) } },
+                    { new: false }
+                );
+            }
+            
+            // Build complete replacement object - use defaults if fields not provided
+            const updateData = {
+                name: name,
+                description: description !== undefined ? description : '', // default ''
+                deadline: deadline,
+                completed: completed !== undefined && completed !== null 
+                    ? (typeof completed === 'string' ? completed.toLowerCase() === 'true' : Boolean(completed))
+                    : false, // default false
+                assignedUser: assignedUser !== undefined ? assignedUser : '', // default ''
+                assignedUserName: 'unassigned' // will be set below if assignedUser is provided
+            };
+            
+            // Handle dueDate (no default in schema, use null if not provided)
+            if (dueDate !== undefined) {
+                updateData.dueDate = dueDate;
+            } else {
+                updateData.dueDate = null;
+            }
+            
+            // If assignedUser is provided, validate and set assignedUserName
+            if (assignedUser !== undefined && assignedUser !== '') {
+                if (!isValidObjectId(assignedUser)) {
+                    return res.status(400).json({ message: 'Invalid assigned user ID', data: {} });
+                }
+                const user = await User.findById(assignedUser);
+                if (!user) {
+                    return res.status(400).json({ message: 'Assigned user not found', data: {} });
+                }
+                if (assignedUserName !== undefined && user.name !== assignedUserName) {
+                    return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
+                }
+                updateData.assignedUserName = user.name;
+            }
+            
+            const new_task = await Task.findByIdAndUpdate(req.params.id, updateData, { new: true });
+            //need to update the user's pendingTasks array
+            if (new_task.assignedUser !== "" && new_task.completed === false) {
+                const result = await User.updateOne(
+                    { _id: new_task.assignedUser, pendingTasks: { $ne: String(new_task._id) } },
+                    { $addToSet: { pendingTasks: String(new_task._id) } }
+                );
+                if (result.matchedCount === 0) {
+                    const userExists = await User.exists({ _id: new_task.assignedUser });
+                    if (!userExists) {
+                        return res.status(404).json({ message: 'User not found', data: {} });
+                    }
+                    return res.status(400).json({ message: 'Task already in user\'s pendingTasks', data: {} });
+                }
+            }
+            return res.json({ message: 'Task updated', data: new_task });
+        }
+        catch (err) {
+            res.status(404).json({ message: 'Task not found', data: {} });
+        }
+    });
+
+    tasksIdRoute.delete(async function (req, res) {
+        try {
+            const task = await Task.findByIdAndDelete(req.params.id);
+
+            if (!task) {
+                return res.status(404).json({ message: 'Task not found', data: {} });
+            }
+            
+            //need to remove the task from the user's pendingTasks array
+            if (task.assignedUser !== "") {
+                await User.findByIdAndUpdate(
+                    task.assignedUser,
+                    { $pull: { pendingTasks: String(task._id) } },
+                    { new: false }
+                );
+            }
+            res.status(204).json({ message: 'Task deleted', data: {} });
+        }
+        catch (err) {
+            res.status(500).json({ message: 'Server error', data: {} });
+        }
+    });
+
+    return tasksRouter;
+}
+```
+
+```javascript
+module.exports = function (router) {
+    const express = require('express');
+    const User = require('../models/user');
+    const Task = require('../models/task');
+    
+    // Create a new router for this module to avoid conflicts
+    const usersRouter = express.Router();
+    
+    // Mounted under /api/users in routes/index.js, so use collection root here
+    const usersRoute = usersRouter.route('/');
+    const usersIdRoute = usersRouter.route('/:id');
+
+    // GET /api/users -> list all users with query params
+    usersRoute.get(async function (req, res) {
+        // Expect JSON-encoded query params: where, sort, select
+        // Numeric params: skip, limit; Flag: count
+        const safeParse = (value) => {
+            if (value === undefined) return undefined;
+            try { return JSON.parse(value); } catch (e) { return { __parse_error: e.message }; }
+        };
+
+        const whereObj = safeParse(req.query.where);
+        const sortObj = safeParse(req.query.sort);
+        const selectObj = safeParse(req.query.select);
+
+        if (whereObj && whereObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for where: ' + whereObj.__parse_error, data: {} });
+        }
+        if (sortObj && sortObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for sort: ' + sortObj.__parse_error, data: {} });
+        }
+        if (selectObj && selectObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for select: ' + selectObj.__parse_error, data: {} });
+        }
+
+        const skip = req.query.skip !== undefined ? parseInt(req.query.skip, 10) : undefined;
+        const limit = req.query.limit !== undefined ? parseInt(req.query.limit, 10) : undefined; // unlimited by default for users
+        const count = req.query.count !== undefined ? String(req.query.count).toLowerCase() === 'true' : false;
+
+        if (req.query.skip !== undefined && Number.isNaN(skip)) {
+            return res.status(400).json({ message: 'Invalid skip value', data: {} });
+        }
+        if (req.query.limit !== undefined && Number.isNaN(limit)) {
+            return res.status(400).json({ message: 'Invalid limit value', data: {} });
+        }
+
+        try {
+            if (count) {
+                const total = await User.countDocuments(whereObj || {});
+                return res.json({ message: 'OK', data: total });
+            }
+
+            let query = User.find(whereObj || {});
+            if (sortObj) query = query.sort(sortObj);
+            if (selectObj) query = query.select(selectObj);
+            if (typeof skip === 'number') query = query.skip(skip);
+            if (typeof limit === 'number') query = query.limit(limit);
+
+            const users = await query.exec();
+            res.json({ message: 'OK', data: users });
+        } catch (err) {
+            res.status(500).json({ message: 'Server error', data: {} });
+        }
+    });
+
+    // POST /api/users -> create a new user
+    usersRoute.post(async function (req, res) {
+        try {
+            const { name, email, pendingTasks } = req.body;
+            if (!name || !email) {
+                return res.status(400).json({ message: 'Name and email are required', data: {} });
+            }
+            //if email is not a valid email (doesn't contain @ and .), return 400
+            if (!email.includes('@') || !email.includes('.') || email.indexOf('@') > email.indexOf('.')) {
+                return res.status(400).json({ message: 'Invalid email', data: {} });
+            }
+            //multiple users cannot have the same email
+            const existingUser = await User.findOne({ email });
+            if (existingUser) {
+                return res.status(400).json({ message: 'User with this email already exists', data: {} });
+            }
+            const user = new User({
+                name,
+                email,
+                pendingTasks: Array.isArray(pendingTasks) ? pendingTasks : [],
+                dateCreated: new Date()
+            });
+
+            const saved = await user.save();
+            res.status(201).json({ message: 'User created', data: saved });
+        } catch (err) {
+            res.status(400).json({ message: 'Error creating user', data: {} });
+        }
+    });
+
+    usersIdRoute.get(async function (req, res) {
+        try {
+            const selectObj = (() => {
+                if (req.query && req.query.select !== undefined) {
+                    try { return JSON.parse(req.query.select); } catch (e) {
+                        return { __parse_error: e.message };
+                    }
+                }
+                return undefined;
+            })();
+            if (selectObj && selectObj.__parse_error) {
+                return res.status(400).json({ message: 'Invalid JSON for select: ' + selectObj.__parse_error, data: {} });
+            }
+
+            const user = await User.findById(req.params.id).select(selectObj || undefined);
+            if (!user) {
+                return res.status(404).json({ message: 'User not found', data: {} });
+            }
+            res.json({ message: 'OK', data: user });
+        }
+        catch (err) {
+            res.status(500).json({ message: 'Server error', data: {} });
+        }
+    });
+
+    usersIdRoute.put(async function (req, res) {
+        try {
+            const { name, email, pendingTasks } = req.body;
+            if (!name || !email) {
+                return res.status(400).json({ message: 'Name and email are required', data: {} });
+            }
+            //if email is not a valid email (doesn't contain @ and .), return 400
+            if (!email.includes('@') || !email.includes('.') || email.indexOf('@') > email.indexOf('.')) {
+                return res.status(400).json({ message: 'Invalid email', data: {} });
+            }
+            //multiple users cannot have the same email
+            const existingUser = await User.findOne({ email });
+            if (existingUser && existingUser._id.toString() !== req.params.id) {
+                return res.status(400).json({ message: 'User with this email already exists', data: {} });
+            }
+
+            const currentUser = await User.findById(req.params.id);
+            if (!currentUser) {
+                return res.status(404).json({ message: 'User not found', data: {} });
+            }
+
+            const userId = req.params.id;
+            const oldPending = Array.isArray(currentUser.pendingTasks) ? currentUser.pendingTasks.map(String) : [];
+            
+            // Replace entire resource - use default [] if pendingTasks not provided
+            const newPendingRaw = pendingTasks !== undefined 
+                ? (Array.isArray(pendingTasks) ? pendingTasks.map(String) : [])
+                : []; // default empty array
+            const newPending = [...new Set(newPendingRaw)]; // Remove duplicates
+
+            const toAdd = newPending; //need to add all new pending tasks, not just the ones that are not already in the user's pendingTasks array
+            const toRemove = oldPending.filter(id => !newPending.includes(id));
+
+            // validate additions are not assigned to someone else and are not already completed
+            if (toAdd.length > 0) {
+                const conflicts = await Task.find({ _id: { $in: toAdd }, assignedUser: { $ne: '' , $nin: [userId] } });
+                const alreadyCompleted = await Task.find({ _id: { $in: toAdd }, completed: true });
+                if (conflicts.length > 0) {
+                    return res.status(400).json({ message: 'Some tasks are already assigned to another user', data: {} });
+                }
+                if (alreadyCompleted.length > 0) {
+                    return res.status(400).json({ message: 'Some tasks are already completed', data: {} });
+                }
+            }
+
+            if (toRemove.length > 0) {
+                await Task.updateMany(
+                    { _id: { $in: toRemove }, assignedUser: userId },
+                    { $set: { assignedUser: '', assignedUserName: 'unassigned' } }
+                );
+            }
+
+            if (toAdd.length > 0) {
+                await Task.updateMany(
+                    { _id: { $in: toAdd } },
+                    { $set: { assignedUser: userId, assignedUserName: name, completed: false } }
+                );
+            }
+
+            const user = await User.findByIdAndUpdate(userId, { name, email, pendingTasks: newPending }, { new: true, setDefaultsOnInsert: true });
+            return res.json({ message: 'User updated', data: user });
+        }
+        catch (err) {
+            return res.status(500).json({ message: 'Server error', data: {} });
+        }
+    });
+
+    usersIdRoute.delete(async function (req, res) {
+        try {
+            const user = await User.findByIdAndDelete(req.params.id);
+            if (!user) {
+                return res.status(404).json({ message: 'User not found', data: {} });
+            }
+            //need to unassign the tasks from the user's pendingTasks array
+            await Task.updateMany({ assignedUser: String(req.params.id) }, { $set: { assignedUser: '', assignedUserName: 'unassigned' } });
+            res.status(204).json({ message: 'User deleted', data: {} });
+        }
+        catch (err) {
+            res.status(500).json({ message: 'Server error', data: {} });
+        }
+    });
+
+    return usersRouter;
+}
+```
+
+Checking if `isValidObjectId` is imported:
+
+
+Adding the `isValidObjectId` import:
+
+
+```javascript
+module.exports = function (router) {
+    const express = require('express');
+    const mongoose = require('mongoose');
+    const Task = require('../models/task');
+    const User = require('../models/user');
+    
+    // Helper function to validate MongoDB ObjectId
+    const isValidObjectId = (id) => {
+        return mongoose.Types.ObjectId.isValid(id);
+    };
+
+    // Create a new router for this module to avoid conflicts
+    const tasksRouter = express.Router();
+
+    // Mounted under /api/tasks in routes/index.js, so use collection root here
+    const tasksRoute = tasksRouter.route('/');
+    const tasksIdRoute = tasksRouter.route('/:id');
+
+    // GET /api/tasks -> list all tasks with query params
+    tasksRoute.get(async function (req, res) {
+        // Expect JSON-encoded query params: where, sort, select
+        // Numeric params: skip, limit; Flag: count
+        const safeParse = (value) => {
+            if (value === undefined) return undefined;
+            try { return JSON.parse(value); } catch (e) { return { __parse_error: e.message }; }
+        };
+
+        const whereObj = safeParse(req.query.where);
+        const sortObj = safeParse(req.query.sort);
+        const selectObj = safeParse(req.query.select);
+
+        if (whereObj && whereObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for where: ' + whereObj.__parse_error, data: {} });
+        }
+        if (sortObj && sortObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for sort: ' + sortObj.__parse_error, data: {} });
+        }
+        if (selectObj && selectObj.__parse_error) {
+            return res.status(400).json({ message: 'Invalid JSON for select: ' + selectObj.__parse_error, data: {} });
+        }
+
+        const skip = req.query.skip !== undefined ? parseInt(req.query.skip, 10) : undefined;
+        const limit = req.query.limit !== undefined ? parseInt(req.query.limit, 10) : 100; // default 100 for tasks
+        const count = req.query.count !== undefined ? String(req.query.count).toLowerCase() === 'true' : false;
+
+        if (req.query.skip !== undefined && Number.isNaN(skip)) {
+            return res.status(400).json({ message: 'Invalid skip value', data: {} });
+        }
+        if (req.query.limit !== undefined && Number.isNaN(limit)) {
+            return res.status(400).json({ message: 'Invalid limit value', data: {} });
+        }
+
+        try {
+            if (count) {
+                const total = await Task.countDocuments(whereObj || {});
+                return res.json({ message: 'OK', data: total });
+            }
+
+            let query = Task.find(whereObj || {});
+            if (sortObj) query = query.sort(sortObj);
+            if (selectObj) query = query.select(selectObj);
+            if (typeof skip === 'number') query = query.skip(skip);
+            query = query.limit(limit); // limit defaults to 100 for tasks
+
+            const tasks = await query.exec();
+            res.json({ message: 'OK', data: tasks });
+        } catch (err) {
+            res.status(500).json({ message: 'Error getting tasks', data: {} });
+        }
+    });
+
+    // POST /api/tasks -> create a new task
+    tasksRoute.post(async function (req, res) {
+        try {
+            const { name, description, deadline, completed, dueDate, assignedUser, assignedUserName } = req.body;
+            if (!name || !deadline) {
+                return res.status(400).json({ message: 'Name and deadline are required', data: {} });
+            }
+            
+            // Build task data, only including provided fields to preserve defaults
+            const taskData = {
+                name,
+                description: description !== undefined ? description : '',
+                deadline,
+                dateCreated: new Date()
+            };
+            // Only set completed if explicitly provided and not null, otherwise use default false
+            if (completed !== undefined && completed !== null) {
+                // Properly parse boolean - handle string 'true'/'false' and actual booleans
+                if (typeof completed === 'string') {
+                    taskData.completed = completed.toLowerCase() === 'true';
+                } else {
+                    taskData.completed = Boolean(completed);
+                }
+            } else {
+                taskData.completed = false; // Explicitly set default
+            }
+            if (dueDate !== undefined) taskData.dueDate = dueDate;
+            if (assignedUser !== undefined) {
+                if (!isValidObjectId(assignedUser)) {
+                    return res.status(400).json({ message: 'Invalid assigned user ID', data: {} });
+                }
+                taskData.assignedUser = assignedUser;
+                const user = await User.findById(assignedUser);
+                if (!user) {
+                    return res.status(400).json({ message: 'Assigned user not found', data: {} });
+                }
+                if (assignedUserName !== undefined && user.name !== assignedUserName) {
+                    return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
+                }
+                taskData.assignedUserName = user.name;
+            }
+            
+            const task = new Task(taskData);
+            const saved = await task.save();
+            // add to user's pendingTasks only if assigned and the SAVED task is not completed
+            // $addToSet automatically prevents duplicates
+            if (saved.assignedUser !== "" && saved.completed === false) {
+                // Use $addToSet to prevent duplicates - silently succeeds if already present
+                await User.updateOne(
+                    { _id: saved.assignedUser },
+                    { $addToSet: { pendingTasks: String(saved._id) } }
+                );
+            }
+
+            return res.status(201).json({ message: 'Task created', data: saved });
+        } catch (err) {
+            res.status(500).json({ message: 'Server error', data: {} });
+        }
+    });
+
+    tasksIdRoute.get(async function (req, res) {
+        try {
+            const selectObj = (() => {
+                if (req.query && req.query.select !== undefined) {
+                    try { return JSON.parse(req.query.select); } catch (e) {
+                        return { __parse_error: e.message };
+                    }
+                }
+                return undefined;
+            })();
+            if (selectObj && selectObj.__parse_error) {
+                return res.status(400).json({ message: 'Invalid JSON for select: ' + selectObj.__parse_error, data: {} });
+            }
+
+            const task = await Task.findById(req.params.id).select(selectObj || undefined);
+            if (!task) {
+                return res.status(404).json({ message: 'Task not found', data: {} });
+            }
+            res.json({ message: 'OK', data: task });
+        }
+        catch (err) {
+            res.status(404).json({ message: 'Task not found', data: {} });
+        }
+    });
+
+    tasksIdRoute.put(async function (req, res) {
+        try {
+            const { name, description, deadline, completed, dueDate, assignedUser, assignedUserName } = req.body;
+            const old_task = await Task.findById(req.params.id);
+            if (!old_task) {
+                return res.status(404).json({ message: 'Task not found', data: {} });
+            }
+            
+            // Validate required fields
+            if (!name || !deadline) {
+                return res.status(400).json({ message: 'Name and deadline are required', data: {} });
+            }
+            
+            //delete the task from the old user's pendingTasks array
+            if (old_task.assignedUser !== "") {
+                await User.findByIdAndUpdate(
+                    old_task.assignedUser,
+                    { $pull: { pendingTasks: String(old_task._id) } },
+                    { new: false }
+                );
+            }
+            
+            // Build complete replacement object - use defaults if fields not provided
+            const updateData = {
+                name: name,
+                description: description !== undefined ? description : '', // default ''
+                deadline: deadline,
+                completed: completed !== undefined && completed !== null 
+                    ? (typeof completed === 'string' ? completed.toLowerCase() === 'true' : Boolean(completed))
+                    : false, // default false
+                assignedUser: assignedUser !== undefined ? assignedUser : '', // default ''
+                assignedUserName: 'unassigned' // will be set below if assignedUser is provided
+            };
+            
+            // Handle dueDate (no default in schema, use null if not provided)
+            if (dueDate !== undefined) {
+                updateData.dueDate = dueDate;
+            } else {
+                updateData.dueDate = null;
+            }
+            
+            // If assignedUser is provided, validate and set assignedUserName
+            if (assignedUser !== undefined && assignedUser !== '') {
+                if (!isValidObjectId(assignedUser)) {
+                    return res.status(400).json({ message: 'Invalid assigned user ID', data: {} });
+                }
+                const user = await User.findById(assignedUser);
+                if (!user) {
+                    return res.status(400).json({ message: 'Assigned user not found', data: {} });
+                }
+                if (assignedUserName !== undefined && user.name !== assignedUserName) {
+                    return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
+                }
+                updateData.assignedUserName = user.name;
+            }
+            
+            const new_task = await Task.findByIdAndUpdate(req.params.id, updateData, { new: true });
+            //need to update the user's pendingTasks array
+            if (new_task.assignedUser !== "" && new_task.completed === false) {
+                const result = await User.updateOne(
+                    { _id: new_task.assignedUser, pendingTasks: { $ne: String(new_task._id) } },
+                    { $addToSet: { pendingTasks: String(new_task._id) } }
+                );
+                if (result.matchedCount === 0) {
+                    const userExists = await User.exists({ _id: new_task.assignedUser });
+                    if (!userExists) {
+                        return res.status(404).json({ message: 'User not found', data: {} });
+                    }
+                    return res.status(400).json({ message: 'Task already in user\'s pendingTasks', data: {} });
+                }
+            }
+            return res.json({ message: 'Task updated', data: new_task });
+        }
+        catch (err) {
+            res.status(404).json({ message: 'Task not found', data: {} });
+        }
+    });
+
+    tasksIdRoute.delete(async function (req, res) {
+        try {
+            const task = await Task.findByIdAndDelete(req.params.id);
+
+            if (!task) {
+                return res.status(404).json({ message: 'Task not found', data: {} });
+            }
+            
+            //need to remove the task from the user's pendingTasks array
+            if (task.assignedUser !== "") {
+                await User.findByIdAndUpdate(
+                    task.assignedUser,
+                    { $pull: { pendingTasks: String(task._id) } },
+                    { new: false }
+                );
+            }
+            res.status(204).json({ message: 'Task deleted', data: {} });
+        }
+        catch (err) {
+            res.status(500).json({ message: 'Server error', data: {} });
+        }
+    });
+
+    return tasksRouter;
+}
+```
+
+Updating the task PUT handler: when `assignedUser` is not provided, set `assignedUserName` to 'unassigned':
+
+
+Checking the current logic:
+
+
+## Summary of Changes:
+
+### PUT `/api/tasks/:id`:
+- Replaces the entire task with provided values
+- Uses defaults for missing fields:
+  - `description`: defaults to `''` if not provided
+  - `completed`: defaults to `false` if not provided
+  - `assignedUser`: defaults to `''` if not provided
+  - `assignedUserName`: defaults to `'unassigned'` if not provided
+  - `dueDate`: defaults to `null` if not provided
+- Required fields (`name`, `deadline`) must be provided
+- Preserves `dateCreated` (not updated)
+
+### PUT `/api/users/:id`:
+- Replaces the entire user with provided values
+- Uses defaults for missing fields:
+  - `pendingTasks`: defaults to `[]` if not provided
+- Required fields (`name`, `email`) must be provided
+- Preserves `dateCreated` (not updated)
+
+### How it works:
+
+**Before (partial update):**
+- If `completed` not provided → preserves existing value
+- If `pendingTasks` not provided → preserves existing array
+
+**After (full replacement):**
+- If `completed` not provided → resets to `false` (default)
+- If `pendingTasks` not provided → resets to `[]` (default)
+- If `assignedUser` not provided → resets to `''` (default)
+
+PUT now replaces the entire resource, using schema defaults for any fields not provided in the request body.
 
