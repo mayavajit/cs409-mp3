@@ -70,6 +70,10 @@ module.exports = function (router) {
             if (!name || !email) {
                 return res.status(400).json({ message: 'Name and email are required', data: {} });
             }
+            //if email is not a valid email (doesn't contain @ and .), return 400
+            if (!email.includes('@') || !email.includes('.') || email.indexOf('@') > email.indexOf('.')) {
+                return res.status(400).json({ message: 'Invalid email', data: {} });
+            }
             //multiple users cannot have the same email
             const existingUser = await User.findOne({ email });
             if (existingUser) {
@@ -120,6 +124,10 @@ module.exports = function (router) {
             if (!name || !email) {
                 return res.status(400).json({ message: 'Name and email are required', data: {} });
             }
+            //if email is not a valid email (doesn't contain @ and .), return 400
+            if (!email.includes('@') || !email.includes('.') || email.indexOf('@') > email.indexOf('.')) {
+                return res.status(400).json({ message: 'Invalid email', data: {} });
+            }
             //multiple users cannot have the same email
             const existingUser = await User.findOne({ email });
             if (existingUser && existingUser._id.toString() !== req.params.id) {
@@ -133,8 +141,11 @@ module.exports = function (router) {
 
             const userId = req.params.id;
             const oldPending = Array.isArray(currentUser.pendingTasks) ? currentUser.pendingTasks.map(String) : [];
-            // Deduplicate the input array before processing
-            const newPendingRaw = Array.isArray(pendingTasks) ? pendingTasks.map(String) : [];
+            
+            // Replace entire resource - use default [] if pendingTasks not provided
+            const newPendingRaw = pendingTasks !== undefined 
+                ? (Array.isArray(pendingTasks) ? pendingTasks.map(String) : [])
+                : []; // default empty array
             const newPending = [...new Set(newPendingRaw)]; // Remove duplicates
 
             const toAdd = newPending; //need to add all new pending tasks, not just the ones that are not already in the user's pendingTasks array

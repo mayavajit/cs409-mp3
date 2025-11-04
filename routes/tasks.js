@@ -1,7 +1,9 @@
 module.exports = function (router) {
     const express = require('express');
+    const mongoose = require('mongoose');
     const Task = require('../models/task');
     const User = require('../models/user');
+
 
     // Create a new router for this module to avoid conflicts
     const tasksRouter = express.Router();
@@ -66,7 +68,7 @@ module.exports = function (router) {
     // POST /api/tasks -> create a new task
     tasksRoute.post(async function (req, res) {
         try {
-            const { name, description, deadline, completed, dueDate, assignedUser, assignedUserName } = req.body;
+            const { name, description, deadline, completed, assignedUser, assignedUserName } = req.body;
             if (!name || !deadline) {
                 return res.status(400).json({ message: 'Name and deadline are required', data: {} });
             }
@@ -89,16 +91,21 @@ module.exports = function (router) {
             } else {
                 taskData.completed = false; // Explicitly set default
             }
-            if (dueDate !== undefined) taskData.dueDate = dueDate;
-            if (assignedUser !== undefined) taskData.assignedUser = assignedUser;
-            const user = await User.findById(assignedUser);
-            if (!user) {
-                return res.status(400).json({ message: 'Assigned user not found', data: {} });
+        
+            if (assignedUser !== undefined) {
+                if (!mongoose.isValidObjectId(assignedUser)) {
+                    return res.status(400).json({ message: 'Invalid assigned user ID', data: {} });
+                }
+                taskData.assignedUser = assignedUser;
+                const user = await User.findById(assignedUser);
+                if (!user) {
+                    return res.status(400).json({ message: 'Assigned user not found', data: {} });
+                }
+                if (assignedUserName !== undefined && user.name !== assignedUserName) {
+                    return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
+                }
+                taskData.assignedUserName = user.name;
             }
-            if (assignedUserName !== undefined && user.name !== assignedUserName) {
-                return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
-            }
-            taskData.assignedUserName = user.name;
             
             const task = new Task(taskData);
             const saved = await task.save();
@@ -145,11 +152,17 @@ module.exports = function (router) {
 
     tasksIdRoute.put(async function (req, res) {
         try {
-            const { name, description, deadline, completed, dueDate, assignedUser, assignedUserName } = req.body;
+            const { name, description, deadline, completed, assignedUser, assignedUserName } = req.body;
             const old_task = await Task.findById(req.params.id);
             if (!old_task) {
                 return res.status(404).json({ message: 'Task not found', data: {} });
             }
+            
+            // Validate required fields
+            if (!name || !deadline) {
+                return res.status(400).json({ message: 'Name and deadline are required', data: {} });
+            }
+            
             //delete the task from the old user's pendingTasks array
             if (old_task.assignedUser !== "") {
                 await User.findByIdAndUpdate(
@@ -159,30 +172,32 @@ module.exports = function (router) {
                 );
             }
             
-            // Build update object with only provided fields to preserve defaults
-            const updateData = {};
-            if (name !== undefined) updateData.name = name;
-            if (description !== undefined) updateData.description = description;
-            if (deadline !== undefined) updateData.deadline = deadline;
-            // Only set completed if explicitly provided and not null
-            if (completed !== undefined && completed !== null) {
-                // Properly parse boolean - handle string 'true'/'false' and actual booleans
-                if (typeof completed === 'string') {
-                    updateData.completed = completed.toLowerCase() === 'true';
-                } else {
-                    updateData.completed = Boolean(completed);
+            // Build complete replacement object - use defaults if fields not provided
+            const updateData = {
+                name: name,
+                description: description !== undefined ? description : '', // default ''
+                deadline: deadline,
+                completed: completed !== undefined && completed !== null 
+                    ? (typeof completed === 'string' ? completed.toLowerCase() === 'true' : Boolean(completed))
+                    : false, // default false
+                assignedUser: assignedUser !== undefined ? assignedUser : '', // default ''
+                assignedUserName: assignedUserName !== undefined ? assignedUserName : 'unassigned' // will be set below if assignedUser is provided
+            };
+            
+            // If assignedUser is provided, validate and set assignedUserName
+            if (assignedUser !== undefined && assignedUser !== '') {
+                if (!mongoose.isValidObjectId(assignedUser)) {
+                    return res.status(400).json({ message: 'Invalid assigned user ID', data: {} });
                 }
+                const user = await User.findById(assignedUser);
+                if (!user) {
+                    return res.status(400).json({ message: 'Assigned user not found', data: {} });
+                }
+                if (assignedUserName !== undefined && user.name !== assignedUserName) {
+                    return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
+                }
+                updateData.assignedUserName = user.name;
             }
-            if (dueDate !== undefined) updateData.dueDate = dueDate;
-            if (assignedUser !== undefined) updateData.assignedUser = assignedUser;
-            const user = await User.findById(assignedUser);
-            if (!user) {
-                return res.status(400).json({ message: 'Assigned user not found', data: {} });
-            }
-            if (assignedUserName !== undefined && user.name !== assignedUserName) {
-                return res.status(400).json({ message: 'Assigned user name does not match', data: {} });
-            }
-            updateData.assignedUserName = user.name;
             
             const new_task = await Task.findByIdAndUpdate(req.params.id, updateData, { new: true });
             //need to update the user's pendingTasks array
@@ -202,7 +217,7 @@ module.exports = function (router) {
             return res.json({ message: 'Task updated', data: new_task });
         }
         catch (err) {
-            res.status(404).json({ message: 'Task not found', data: {} });
+            res.status(500).json({ message: 'Server error', data: {} });
         }
     });
 
