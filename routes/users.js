@@ -153,17 +153,22 @@ module.exports = function (router) {
 
             // validate additions are not already completed
             if (toAdd.length > 0) {
-                //const conflicts = await Task.find({ _id: { $in: toAdd }, assignedUser: { $ne: '' , $nin: [userId] } });
+                const conflicts = await Task.find({ _id: { $in: toAdd }, assignedUser: { $ne: '' , $nin: [userId] } });
                 const alreadyCompleted = await Task.find({ _id: { $in: toAdd }, completed: true });
                 if (alreadyCompleted.length > 0) {
                     return res.status(400).json({ message: 'Some tasks are already completed', data: {} });
                 }
-                /*
+                
                 if (conflicts.length > 0) {
                     //need to delete the tasks from old users's pendingTasks array
                     //return res.status(400).json({ message: 'Some tasks are already assigned to another user', data: {} });
-                    await Task.updateMany({ _id: { $in: toAdd } }, { $set: { assignedUser: '', assignedUserName: 'unassigned' } });
-                }*/
+                    for (const conflict of conflicts) {
+                        const oldUser = await User.findById(conflict.assignedUser);
+                        //need to delete the task from old user's pendingTasks array
+                        oldUser.pendingTasks = oldUser.pendingTasks.filter(id => id !== conflict._id.toString());
+                        await oldUser.save();
+                    }
+                }
                 
             }
 
