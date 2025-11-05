@@ -92,7 +92,7 @@ module.exports = function (router) {
                 taskData.completed = false; // Explicitly set default
             }
         
-            if (assignedUser !== undefined) {
+            if (assignedUser !== undefined && assignedUser !== '') {
                 if (!mongoose.isValidObjectId(assignedUser)) {
                     return res.status(400).json({ message: 'Invalid assigned user ID', data: {} });
                 }
@@ -146,7 +146,7 @@ module.exports = function (router) {
             res.json({ message: 'OK', data: task });
         }
         catch (err) {
-            res.status(404).json({ message: 'Task not found', data: {} });
+            res.status(500).json({ message: 'Server error', data: {} });
         }
     });
 

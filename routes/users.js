@@ -71,7 +71,7 @@ module.exports = function (router) {
                 return res.status(400).json({ message: 'Name and email are required', data: {} });
             }
             //if email is not a valid email (doesn't contain @ and .), return 400
-            if (!email.includes('@') || !email.includes('.') || email.indexOf('@') > email.indexOf('.')) {
+            if (!email.includes('@') || !email.includes('.')) {
                 return res.status(400).json({ message: 'Invalid email', data: {} });
             }
             //multiple users cannot have the same email
@@ -89,7 +89,7 @@ module.exports = function (router) {
             const saved = await user.save();
             res.status(201).json({ message: 'User created', data: saved });
         } catch (err) {
-            res.status(400).json({ message: 'Error creating user', data: {} });
+            res.status(500).json({ message: 'Server error', data: {} });
         }
     });
 
@@ -125,7 +125,7 @@ module.exports = function (router) {
                 return res.status(400).json({ message: 'Name and email are required', data: {} });
             }
             //if email is not a valid email (doesn't contain @ and .), return 400
-            if (!email.includes('@') || !email.includes('.') || email.indexOf('@') > email.indexOf('.')) {
+            if (!email.includes('@') || !email.includes('.')) {
                 return res.status(400).json({ message: 'Invalid email', data: {} });
             }
             //multiple users cannot have the same email
@@ -151,16 +151,20 @@ module.exports = function (router) {
             const toAdd = newPending; //need to add all new pending tasks, not just the ones that are not already in the user's pendingTasks array
             const toRemove = oldPending.filter(id => !newPending.includes(id));
 
-            // validate additions are not assigned to someone else and are not already completed
+            // validate additions are not already completed
             if (toAdd.length > 0) {
-                const conflicts = await Task.find({ _id: { $in: toAdd }, assignedUser: { $ne: '' , $nin: [userId] } });
+                //const conflicts = await Task.find({ _id: { $in: toAdd }, assignedUser: { $ne: '' , $nin: [userId] } });
                 const alreadyCompleted = await Task.find({ _id: { $in: toAdd }, completed: true });
-                if (conflicts.length > 0) {
-                    return res.status(400).json({ message: 'Some tasks are already assigned to another user', data: {} });
-                }
                 if (alreadyCompleted.length > 0) {
                     return res.status(400).json({ message: 'Some tasks are already completed', data: {} });
                 }
+                /*
+                if (conflicts.length > 0) {
+                    //need to delete the tasks from old users's pendingTasks array
+                    //return res.status(400).json({ message: 'Some tasks are already assigned to another user', data: {} });
+                    await Task.updateMany({ _id: { $in: toAdd } }, { $set: { assignedUser: '', assignedUserName: 'unassigned' } });
+                }*/
+                
             }
 
             if (toRemove.length > 0) {
